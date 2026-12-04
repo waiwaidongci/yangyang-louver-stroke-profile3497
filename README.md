@@ -55,6 +55,20 @@ curl --fail http://127.0.0.1:18331/api/auth/login \
 
 对照容量 0 和 5，测试删除中间帧时的失败路径，并核对异常清单没有同次行程的交叉回放区间。
 
+## 双路补帧与台架领单交接
+
+主路（main）丢帧时，若同一台架的备路（backup）仍有节拍一致的记录，先用**同台架两路都拍到的帧**拟合 `主路角度 ≈ slope × 备路角度 + intercept` 的仿射校准（按台架分组，样本不足时回退全局拟合），再把校准后的备路读数补到主路缺失帧，形成无缺帧、无重复帧的规范单路批次，对**全批**重跑同一套矩阵剖面检测。放行门槛不变：仍是 `holdout_p90_profile_distance <= 0.40`（`/api/workflow` 的 `handoff_rule`）。通道可用 `channel` 或 `route` 字段标记，取值 `main`/`primary`/`主路` 与 `backup`/`secondary`/`备路` 等别名；缺省即主路，旧的四字段批次校验与输入 SHA-256 形状保持不变。
+
+补帧与领单都写入 append-only 台账 `dispatch_ledger`，以全局单调 `seq` 作为**入账顺序**；同一批次的补帧/实测/领单事务持有 per-batch 咨询锁，并发请求按入账先后线性化：
+
+- `POST /api/louver-frame-repairs`：入参 `dataset_id`（已导入的双路批次），可选 `parameters`、`backup_rows`、`Idempotency-Key`；同步完成校准、补缺与全批打分，返回校准参数、补缺帧清单、指标、门槛结论与估分异常段，并生成 `generation=1` 的派生批次与已成功运行。也支持直接在请求体带 `rows`（内联双路观测）或走别名 `POST /api/louver-motion-samples/{dataset_id}/frame-repairs`、`POST /api/frame-repairs`。
+- `POST /api/louver-frame-repairs/{repair_id}/main-measurements`（或 `POST /api/louver-frame-measurements` 带 `dataset_id`）：补回主路实测帧，替换对应节拍的校准补缺，生成下一重算世代；派发看板只采用**最新就绪**重算结果。
+- `POST /api/louver-dispatch/orders`（别名 `/api/louver-dispatch/claims`、`/api/louver-claims`、`/api/dispatch-orders`、`/api/rig-orders`）：台架凭估分结果的 `record_id`（异常窗首帧 ID）或 `segment`/扁平坐标 `cycle_code+start_sample+end_sample` 领段，可带 `claim_key` 或 `Idempotency-Key` 重试。返回 `adjudication`（`against_latest`/`on_estimate`）、`claim_ledger_seq`、`preceding_frame_seq` 与对最新重算的 `segment_state`（`stable`/`shifted`/`disappeared`/`pending`）。
+- `GET /api/louver-dispatch/board?dataset_id=&capacity=`（别名 `/api/louver-dispatch-plan`、`GET /api/louver-dispatch`）：返回最新世代、门槛结论、全部原单、`paused_cycles` 与按新结果生成的交接计划。`POST /api/louver-dispatch/dispatch` 在最新重算未就绪时返回 `409 recompute_pending`。
+- `POST /api/louver-dispatch/orders/{order_id}/receipts`：原单在段移位或消失后**仍可**提交 `completed`（完工，接受 `complete`/`done`/`完工` 等别名）或 `cancelled`（撤单，接受 `cancel`/`撤单` 等）回执，字段名兼容 `outcome`/`verdict`/`type`/`status`/`result` 与 `receipt_id`/`receipt_key`/`idempotency_key`。回执以 `(order_id, receipt_key)` 唯一约束和行锁幂等结单：重试返回同一结算、不重复写回执/台账；不同结论重复结单返回 `409 order_settled`。
+
+已领段相对最新重算为 `shifted`（同行程仍有重叠/邻近异常窗）或 `disappeared`（该行程不再有异常窗）时，该原单保持 `claimed` 且其行程进入 `paused_cycles`：**收到回执前本行程暂停再派**，看板计划剔除该行程；其他行程不受影响，照常按最新结果用 `handoff.plan` 交接互不重叠片段。原单收到任一终态回执后解除暂停；同一行程上的其他未结原单仍各自独立阻塞。`GET /api/louver-dispatch/ledger?dataset_id=` 可核对全部入账顺序与裁定依据。新表结构见 `backend/migrations/002_collaborative_dispatch.sql`，领域规则见 `backend/src/domain/channel_repair.py`，编排见 `backend/src/services/dispatch.py` 与 `backend/src/routes/dispatch.py`。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -70,8 +84,8 @@ curl --fail http://127.0.0.1:18331/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛和样本；`channel_repair.py` 负责双路校准补缺与领段移位/消失裁定，`handoff.py` 负责容量片段规划。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；`routes/dispatch.py`、`services/dispatch.py`、`models/dispatch.py` 与 `migrations/002_collaborative_dispatch.sql` 实现台账顺序、补帧世代、领单与幂等回执。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
 

@@ -9,7 +9,12 @@ from src.models import audit, datasets
 
 def prepare(data):
     try:
-        rows = normalize([row.model_dump() for row in data.rows])
+        # Drop unset optional discriminators so legacy single-channel rows keep
+        # their exact stored shape (and therefore their input SHA-256).
+        rows = normalize([
+            {key: value for key, value in row.model_dump().items() if value is not None}
+            for row in data.rows
+        ])
     except ValueError as error:
         raise Problem(422, "invalid_observations", str(error)) from None
     if len(rows) < MIN_ROWS:

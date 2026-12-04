@@ -14,12 +14,16 @@ MIN_ROWS = 35
 
 
 class Observation(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False, strict=True)
+    # 双路拍摄时用 channel/route 区分主路(main)与备路(backup)；缺省即主路，
+    # 因此既有单路批次的载荷与校验行为保持不变。其余通道别名作为扩展字段保留。
+    model_config = ConfigDict(extra="allow", str_strip_whitespace=True, allow_inf_nan=False, strict=True)
     id: str = Field(min_length=1, max_length=48, pattern=r"^[A-Za-z0-9._-]+$")
     cycle_code: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9._-]+$")
     rig: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9._-]+$")
     sample_index: int = Field(ge=0, le=500)
     angle_deg: float = Field(ge=0, le=90)
+    channel: str | None = Field(default=None, max_length=32)
+    route: str | None = Field(default=None, max_length=32)
 
 
 class Parameters(BaseModel):
